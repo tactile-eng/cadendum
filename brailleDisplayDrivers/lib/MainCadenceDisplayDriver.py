@@ -1,3 +1,4 @@
+import ctypes
 import ctypes.wintypes
 from logHandler import log
 from brailleDisplayDrivers.hidBrailleStandard import HidBrailleDriver
@@ -14,6 +15,7 @@ from hwIo import hid
 import hidpi
 import hwPortUtils
 import brailleInput
+import comtypes
 
 from ctypes import Structure, c_void_p
 from ctypes.wintypes import DWORD, HWND, PULONG
@@ -28,7 +30,7 @@ class SP_DEVINFO_DATA(Structure):
 
 	_fields_ = (
 		("cbSize", DWORD),
-		("ClassGuid", hwPortUtils.GUID),
+		("ClassGuid", comtypes.GUID),
 		("DevInst", DWORD),
 		("Reserved", PULONG),
 	)
@@ -41,26 +43,54 @@ gdi32 = ctypes.windll.gdi32
 hidDll = ctypes.windll.hid
 
 CM_Get_Parent = ctypes.windll.cfgmgr32.CM_Get_Parent
-CM_Get_Parent.argtypes = [ctypes.POINTER(hwPortUtils.DWORD), hwPortUtils.DWORD, ctypes.c_ulong]
-CM_Get_Parent.restype = hwPortUtils.DWORD
+CM_Get_Parent.argtypes = [ctypes.POINTER(ctypes.wintypes.DWORD), ctypes.wintypes.DWORD, ctypes.c_ulong]
+CM_Get_Parent.restype = ctypes.wintypes.DWORD
 
 SetupDiOpenDeviceInfoW = ctypes.windll.setupapi.SetupDiOpenDeviceInfoW 
 SetupDiOpenDeviceInfoW.argtypes = [HDEVINFO,
 	ctypes.wintypes.LPCWSTR,
 	HWND,
-	hwPortUtils.DWORD,
+	ctypes.wintypes.DWORD,
 	ctypes.POINTER(SP_DEVINFO_DATA)]
 SetupDiOpenDeviceInfoW.restype = ctypes.c_bool
+
+class DEVPROPKEY(Structure):
+	_fields_ = (
+		("DEVPROPGUID", comtypes.GUID),
+		("DEVPROPID", ctypes.wintypes.ULONG),
+	)
+
+CM_Get_Device_ID = ctypes.WINFUNCTYPE(None)(("CM_Get_Device_IDW", ctypes.windll.cfgmgr32))
+CM_Get_Device_ID.argtypes = (
+	DWORD,  # dnDevInst
+	ctypes.c_wchar_p,  # Buffer
+	ctypes.wintypes.ULONG,  # BufferLen
+	ctypes.wintypes.ULONG,  # ulFlags
+)
+CM_Get_Device_ID.restype = ctypes.wintypes.DWORD
+
+SetupDiGetDeviceProperty = ctypes.WINFUNCTYPE(None)(("SetupDiGetDevicePropertyW", ctypes.windll.setupapi))
+SetupDiGetDeviceProperty.argtypes = (
+	HDEVINFO,  # DeviceInfoSet
+	ctypes.POINTER(SP_DEVINFO_DATA),  # DeviceInfoData
+	ctypes.POINTER(DEVPROPKEY),  # PropertyKey
+	ctypes.wintypes.PDWORD,  # PropertyType
+	ctypes.c_void_p,  # PropertyBuffer
+	ctypes.wintypes.DWORD,  # PropertyBufferSize
+	ctypes.wintypes.PDWORD,  # RequiredSize
+	ctypes.wintypes.DWORD,  # Flags
+)
+SetupDiGetDeviceProperty.restype = ctypes.wintypes.BOOL
 
 def getParent(child_dev_inst: SP_DEVINFO_DATA, g_hdi: HDEVINFO) -> SP_DEVINFO_DATA:
 	buf = ctypes.create_unicode_buffer(1024)
 
-	parent_dev_inst = hwPortUtils.DWORD()
+	parent_dev_inst = ctypes.wintypes.DWORD()
 	ret = CM_Get_Parent(ctypes.byref(parent_dev_inst), child_dev_inst.DevInst, ctypes.c_ulong(0))
 	if ret != 0:
 		raise ctypes.WinError(ctypes.get_last_error())
 
-	ret = hwPortUtils.CM_Get_Device_ID(parent_dev_inst, buf, ctypes.sizeof(buf) - 1, 0)
+	ret = CM_Get_Device_ID(parent_dev_inst, buf, ctypes.sizeof(buf) - 1, 0)
 	if ret != 0:
 		raise ctypes.WinError(ctypes.get_last_error())
 	
@@ -74,9 +104,9 @@ def getParent(child_dev_inst: SP_DEVINFO_DATA, g_hdi: HDEVINFO) -> SP_DEVINFO_DA
 
 def getName(dev_inst: SP_DEVINFO_DATA, g_hdi: HDEVINFO) -> str:
 	buf = ctypes.create_unicode_buffer(1024)
-	DEVPKEY_NAME = hwPortUtils.DEVPROPKEY(hwPortUtils.GUID("{b725f130-47ef-101a-a5f1-02608c9eebac}"), 10)
-	propRegDataType = hwPortUtils.DWORD()
-	if not hwPortUtils.SetupDiGetDeviceProperty(
+	DEVPKEY_NAME = DEVPROPKEY(comtypes.GUID("{b725f130-47ef-101a-a5f1-02608c9eebac}"), 10)
+	propRegDataType = ctypes.wintypes.DWORD()
+	if not SetupDiGetDeviceProperty(
 		g_hdi,
 		ctypes.byref(dev_inst),
 		ctypes.byref(DEVPKEY_NAME),
