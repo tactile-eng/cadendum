@@ -1,9 +1,7 @@
-import ctypes
 import ctypes.wintypes
 from logHandler import log
 from brailleDisplayDrivers.hidBrailleStandard import HidBrailleDriver
 import bdDetect
-import math
 import ctypes
 from enum import Enum
 import math
@@ -15,11 +13,14 @@ from hwIo import hid
 import hidpi
 import hwPortUtils
 import brailleInput
-import comtypes
+import time
 
 from ctypes import Structure, c_void_p
 from ctypes.wintypes import DWORD, HWND, PULONG
+
 HDEVINFO = c_void_p
+
+
 class SP_DEVINFO_DATA(Structure):
 	"""
 	An SP_DEVINFO_DATA structure defines a device instance that is a member of a device information set.
@@ -30,7 +31,7 @@ class SP_DEVINFO_DATA(Structure):
 
 	_fields_ = (
 		("cbSize", DWORD),
-		("ClassGuid", comtypes.GUID),
+		("ClassGuid", hwPortUtils.GUID),
 		("DevInst", DWORD),
 		("Reserved", PULONG),
 	)
@@ -38,49 +39,75 @@ class SP_DEVINFO_DATA(Structure):
 	def __str__(self):
 		return f"ClassGuid:{self.ClassGuid} DevInst:{self.DevInst}"
 
+
+class DEVPROPKEY(ctypes.Structure):
+	_fields_ = (
+		("fmtid", hwPortUtils.GUID),
+		("pid", ctypes.wintypes.DWORD),
+	)
+
+
 user32 = ctypes.windll.user32
 gdi32 = ctypes.windll.gdi32
 hidDll = ctypes.windll.hid
 
 CM_Get_Parent = ctypes.windll.cfgmgr32.CM_Get_Parent
-CM_Get_Parent.argtypes = [ctypes.POINTER(ctypes.wintypes.DWORD), ctypes.wintypes.DWORD, ctypes.c_ulong]
+CM_Get_Parent.argtypes = [
+	ctypes.POINTER(ctypes.wintypes.DWORD),
+	ctypes.wintypes.DWORD,
+	ctypes.wintypes.ULONG,
+]
 CM_Get_Parent.restype = ctypes.wintypes.DWORD
 
-SetupDiOpenDeviceInfoW = ctypes.windll.setupapi.SetupDiOpenDeviceInfoW 
-SetupDiOpenDeviceInfoW.argtypes = [HDEVINFO,
+# Direct WinAPI binding to avoid winBindings import issues.
+CM_Get_Device_IDW = ctypes.windll.cfgmgr32.CM_Get_Device_IDW
+CM_Get_Device_IDW.argtypes = [
+	ctypes.wintypes.DWORD,   # dnDevInst
+	ctypes.wintypes.LPWSTR,  # Buffer
+	ctypes.wintypes.ULONG,   # BufferLen (in WCHARs)
+	ctypes.wintypes.ULONG,   # ulFlags
+]
+CM_Get_Device_IDW.restype = ctypes.wintypes.DWORD
+
+SetupDiOpenDeviceInfoW = ctypes.windll.setupapi.SetupDiOpenDeviceInfoW
+SetupDiOpenDeviceInfoW.argtypes = [
+	HDEVINFO,
 	ctypes.wintypes.LPCWSTR,
 	HWND,
-	ctypes.wintypes.DWORD,
-	ctypes.POINTER(SP_DEVINFO_DATA)]
+	hwPortUtils.DWORD,
+	ctypes.POINTER(SP_DEVINFO_DATA),
+]
 SetupDiOpenDeviceInfoW.restype = ctypes.c_bool
 
-class DEVPROPKEY(Structure):
-	_fields_ = (
-		("DEVPROPGUID", comtypes.GUID),
-		("DEVPROPID", ctypes.wintypes.ULONG),
-	)
+# Direct SetupAPI binding to avoid hwPortUtils deprecation warnings.
+SetupDiGetDevicePropertyW = ctypes.windll.setupapi.SetupDiGetDevicePropertyW
+SetupDiGetDevicePropertyW.argtypes = [
+	HDEVINFO,
+	ctypes.POINTER(SP_DEVINFO_DATA),
+	ctypes.POINTER(DEVPROPKEY),
+	ctypes.POINTER(ctypes.wintypes.DWORD),
+	ctypes.c_void_p,
+	ctypes.wintypes.DWORD,
+	ctypes.POINTER(ctypes.wintypes.DWORD),
+	ctypes.wintypes.DWORD,
+]
+SetupDiGetDevicePropertyW.restype = ctypes.c_bool
 
-CM_Get_Device_ID = ctypes.WINFUNCTYPE(None)(("CM_Get_Device_IDW", ctypes.windll.cfgmgr32))
-CM_Get_Device_ID.argtypes = (
-	DWORD,  # dnDevInst
-	ctypes.c_wchar_p,  # Buffer
-	ctypes.wintypes.ULONG,  # BufferLen
-	ctypes.wintypes.ULONG,  # ulFlags
-)
-CM_Get_Device_ID.restype = ctypes.wintypes.DWORD
 
-SetupDiGetDeviceProperty = ctypes.WINFUNCTYPE(None)(("SetupDiGetDevicePropertyW", ctypes.windll.setupapi))
-SetupDiGetDeviceProperty.argtypes = (
-	HDEVINFO,  # DeviceInfoSet
-	ctypes.POINTER(SP_DEVINFO_DATA),  # DeviceInfoData
-	ctypes.POINTER(DEVPROPKEY),  # PropertyKey
-	ctypes.wintypes.PDWORD,  # PropertyType
-	ctypes.c_void_p,  # PropertyBuffer
-	ctypes.wintypes.DWORD,  # PropertyBufferSize
-	ctypes.wintypes.PDWORD,  # RequiredSize
-	ctypes.wintypes.DWORD,  # Flags
-)
-SetupDiGetDeviceProperty.restype = ctypes.wintypes.BOOL
+# ---- NVDA compatibility shims ----
+
+# Protocol enum migration compatibility: DeviceType -> ProtocolType
+try:
+	ProtocolType = bdDetect.ProtocolType
+	PROTO_HID = ProtocolType.hid
+except Exception:
+	# Older NVDA fallback
+	PROTO_HID = bdDetect.DeviceType.HID
+
+
+def _is_winerror_busy(exc: BaseException) -> bool:
+	return getattr(exc, "winerror", None) == 32
+
 
 def getParent(child_dev_inst: SP_DEVINFO_DATA, g_hdi: HDEVINFO) -> SP_DEVINFO_DATA:
 	buf = ctypes.create_unicode_buffer(1024)
@@ -90,35 +117,41 @@ def getParent(child_dev_inst: SP_DEVINFO_DATA, g_hdi: HDEVINFO) -> SP_DEVINFO_DA
 	if ret != 0:
 		raise ctypes.WinError(ctypes.get_last_error())
 
-	ret = CM_Get_Device_ID(parent_dev_inst, buf, ctypes.sizeof(buf) - 1, 0)
+	# Use direct cfgmgr32 API to avoid deprecated hwPortUtils.CM_Get_Device_ID.
+	ret = CM_Get_Device_IDW(parent_dev_inst, buf, ctypes.sizeof(buf) // ctypes.sizeof(ctypes.c_wchar), 0)
 	if ret != 0:
 		raise ctypes.WinError(ctypes.get_last_error())
-	
+
 	parent_devinfo_data = SP_DEVINFO_DATA()
 	parent_devinfo_data.cbSize = ctypes.sizeof(SP_DEVINFO_DATA)
 	ret = SetupDiOpenDeviceInfoW(g_hdi, buf.value, None, 0, ctypes.byref(parent_devinfo_data))
 	if not ret:
 		raise ctypes.WinError(ctypes.get_last_error())
-	
+
 	return parent_devinfo_data
+
 
 def getName(dev_inst: SP_DEVINFO_DATA, g_hdi: HDEVINFO) -> str:
 	buf = ctypes.create_unicode_buffer(1024)
-	DEVPKEY_NAME = DEVPROPKEY(comtypes.GUID("{b725f130-47ef-101a-a5f1-02608c9eebac}"), 10)
-	propRegDataType = ctypes.wintypes.DWORD()
-	if not SetupDiGetDeviceProperty(
+	requiredSize = ctypes.wintypes.DWORD(0)
+	propRegDataType = ctypes.wintypes.DWORD(0)
+
+	# DEVPKEY_NAME
+	depkey_name = DEVPROPKEY(hwPortUtils.GUID("{b725f130-47ef-101a-a5f1-02608c9eebac}"), 10)
+
+	ok = SetupDiGetDevicePropertyW(
 		g_hdi,
 		ctypes.byref(dev_inst),
-		ctypes.byref(DEVPKEY_NAME),
+		ctypes.byref(depkey_name),
 		ctypes.byref(propRegDataType),
-		ctypes.byref(buf),
-		ctypes.sizeof(buf) - 1,
-		None,
+		ctypes.cast(buf, ctypes.c_void_p),
+		ctypes.sizeof(buf),
+		ctypes.byref(requiredSize),
 		0,
-	):
+	)
+	if not ok:
 		raise ctypes.WinError(ctypes.get_last_error())
-	else:
-		return buf.value
+	return buf.value
 
 
 # device buttons
@@ -143,6 +176,7 @@ class MiniKey(Enum):
 	Dot7 = 14
 	Dot8 = 15
 	Space = 16
+
 
 # key IDs for right-side device when using two-device mode
 rightKeys = {
@@ -227,10 +261,12 @@ DOT_KEYS = [
 	MiniKey.Dot8,
 ]
 
+
 # whether the device is a left type or right type
 class DevSide(Enum):
 	Left = 0
 	Right = 1
+
 
 # a position for where the device is
 class DevPosition(Enum):
@@ -239,10 +275,12 @@ class DevPosition(Enum):
 	TopLeft = 2
 	TopRight = 3
 
+
 # is a bluetooth device a Cadence device?
 def isDeviceCadence(m):
 	log.info(f"possible cadence device {m} {'Dev_VID&02361f' in m.id}")
 	return "Dev_VID&02361f_PID&52ae" in m.id
+
 
 def getDevicePosition(side: DevSide, flipped: bool) -> DevPosition:
 	if side == DevSide.Left:
@@ -256,12 +294,15 @@ def getDevicePosition(side: DevSide, flipped: bool) -> DevPosition:
 		else:
 			return DevPosition.BottomRight
 
+
 # braille dot order
-brailleOffsets = [[0,0], [0,1], [0,2], [1,0], [1,1], [1,2], [0,3], [1,3]]
+brailleOffsets = [[0, 0], [0, 1], [0, 2], [1, 0], [1, 1], [1, 2], [0, 3], [1, 3]]
+
 
 # for debugging purposes
 def debugImage(image: list[list[bool]]) -> str:
 	return "\n".join(["".join(["#" if pix else " " for pix in row]) for row in image])
+
 
 # boolean 2d array to list of braille codes
 def imageToCells(image: list[list[bool]]) -> list[int]:
@@ -278,9 +319,10 @@ def imageToCells(image: list[list[bool]]) -> list[int]:
 				sourceY = cellY * 4 + offset[1]
 				valBool = image[sourceY][sourceX]
 				if valBool:
-					cellOut += 2**pixI
+					cellOut += 2 ** pixI
 			out.append(cellOut)
 	return out
+
 
 # list of braille codes to boolean 2d array
 def cellsToImage(cells: list[int], numRows: int) -> list[list[bool]]:
@@ -298,15 +340,18 @@ def cellsToImage(cells: list[int], numRows: int) -> list[list[bool]]:
 			image[y][x] = val
 	return image
 
+
 # join two boolean 2d arrays horizontally
 def joinImagesHorizontally(imageLeft: list[list[bool]], imageRight: list[list[bool]]):
 	return [rowLeft + rowRight for (rowLeft, rowRight) in zip(imageLeft, imageRight)]
+
 
 # flip boolean 2d array 180 degrees
 def flipImage(image: list[list[bool]]) -> list[list[bool]]:
 	height = len(image)
 	width = len(image[0])
 	return [[image[height - y - 1][width - x - 1] for x in range(width)] for y in range(height)]
+
 
 class HidFeatureReport(hid.HidOutputReport):
 	_reportType = hidpi.HIDP_REPORT_TYPE.FEATURE
@@ -316,6 +361,7 @@ class HidFeatureReport(hid.HidOutputReport):
 		self._reportSize = device.caps.FeatureReportByteLength
 		self._reportBuf = ctypes.c_buffer(self._reportSize)
 		self._reportBuf[0] = 0
+
 
 class MiniKeyInputGesture(braille.BrailleDisplayGesture, brailleInput.BrailleInputGesture):
 	source = HidBrailleDriver.name
@@ -331,8 +377,9 @@ class MiniKeyInputGesture(braille.BrailleDisplayGesture, brailleInput.BrailleInp
 			for key in keys:
 				if key in DOT_KEYS:
 					self.dots |= 1 << DOT_KEYS.index(key)
-		
+
 		self.id = "+".join(self.keyNames)
+
 
 # Represents either a single device or a pair of two devices (where the second one is bluetooth connected to the first one)
 # Isn't visible to NVDA, see CadenceDisplayDriver
@@ -343,7 +390,7 @@ class CadenceDeviceDriver(HidBrailleDriver):
 	@classmethod
 	def registerAutomaticDetection(cls, driverRegistrar: bdDetect.DriverRegistrar):
 		driverRegistrar.addUsbDevices(
-			bdDetect.DeviceType.HID,
+			PROTO_HID,
 			{
 				"VID_361F&PID_52AE",
 			},
@@ -368,7 +415,7 @@ class CadenceDeviceDriver(HidBrailleDriver):
 			if self.actualNumCols == 48:
 				self.actualNumRows = 4
 				self.actualNumCols = 12
-		
+
 		if self.actualNumRows != 4 or not (self.actualNumCols == 12 or self.actualNumCols == 24):
 			raise Exception("unknown screen size")
 
@@ -379,7 +426,8 @@ class CadenceDeviceDriver(HidBrailleDriver):
 			hidpi.HIDP_REPORT_TYPE.FEATURE,
 			ctypes.byref(self.valueCapsList),
 			ctypes.byref(numValueCaps),
-			self._dev._pd)
+			self._dev._pd,
+		)
 
 		self.isOneHanded = not self.isTwoDevices()
 
@@ -488,6 +536,7 @@ class CadenceDeviceDriver(HidBrailleDriver):
 	def saveSettings(self):
 		pass
 
+
 # A driver for multiple devices connected simultaneously
 # This is the driver than NVDA sees, but actual communication with the device is delegated to CadenceDeviceDriver
 class MainCadenceDisplayDriver(braille.BrailleDisplayDriver):
@@ -508,7 +557,7 @@ class MainCadenceDisplayDriver(braille.BrailleDisplayDriver):
 	@classmethod
 	def registerAutomaticDetection(cls, driverRegistrar: bdDetect.DriverRegistrar):
 		driverRegistrar.addUsbDevices(
-			bdDetect.DeviceType.HID,
+			PROTO_HID,
 			{
 				"VID_361F&PID_52AE",
 			},
@@ -528,21 +577,26 @@ class MainCadenceDisplayDriver(braille.BrailleDisplayDriver):
 		self.keyGestureHandled = False
 		self.lastDisplayedText = None
 
+		# cooldown tracker for busy HID paths (prevents tight reconnect loops)
+		self._busyUntilByPath: dict[str, float] = {}
+
 		# check for USB devices
 		for devMatch in self._getTryPorts("usb"):
-			if devMatch.type != bdDetect.DeviceType.HID:
+			if devMatch.type != PROTO_HID:
 				continue
-			device = CadenceDeviceDriver(devMatch, self, len(self.devices))
-			self.devices.append(device)
+			device = self._tryCreateDevice(devMatch)
+			if device is not None:
+				self.devices.append(device)
 
 		# if no USB devices, check for bluetooth devices
 		# TODO figure out a way to determine which usb and bluetooth connections are the same device in case we want to connect to a mix of USB and bluetooth devices
 		if len(self.devices) == 0:
 			for devMatch in self._getTryPorts("bluetooth"):
-				if devMatch.type != bdDetect.DeviceType.HID:
+				if devMatch.type != PROTO_HID:
 					continue
-				device = CadenceDeviceDriver(devMatch, self, len(self.devices))
-				self.devices.append(device)
+				device = self._tryCreateDevice(devMatch)
+				if device is not None:
+					self.devices.append(device)
 
 		# if no devices, error
 		if len(self.devices) == 0:
@@ -557,13 +611,60 @@ class MainCadenceDisplayDriver(braille.BrailleDisplayDriver):
 		# initialize screen size
 		self.updateScreenSize()
 
+	def _tryCreateDevice(self, devMatch):
+		devicePath = ""
+		try:
+			devicePath = devMatch.deviceInfo.get("devicePath", "") if hasattr(devMatch, "deviceInfo") else ""
+		except Exception:
+			devicePath = ""
+
+		if devicePath:
+			# Avoid trying to open a path already connected by this driver instance.
+			for existing in self.devices:
+				try:
+					if (
+						hasattr(existing, "_dev")
+						and existing._dev
+						and hasattr(existing._dev, "_file")
+						and existing._dev._file
+						and getattr(existing._dev._file, "name", None) == devicePath
+					):
+						return None
+				except Exception:
+					pass
+
+			now = time.monotonic()
+			busyUntil = self._busyUntilByPath.get(devicePath, 0.0)
+			if now < busyUntil:
+				log.debug(f"Skipping temporarily busy cadence HID path: {devicePath}")
+				return None
+
+		try:
+			return CadenceDeviceDriver(devMatch, self, len(self.devices))
+		except PermissionError as e:
+			if _is_winerror_busy(e):
+				if devicePath:
+					# Longer cooldown to stop scan-loop thrash on busy Bluetooth HID.
+					self._busyUntilByPath[devicePath] = time.monotonic() + 10.0
+				log.debug(f"Cadence HID device busy, skipping for now: {devicePath}")
+				return None
+			raise
+		except OSError as e:
+			if _is_winerror_busy(e):
+				if devicePath:
+					# Longer cooldown to stop scan-loop thrash on busy Bluetooth HID.
+					self._busyUntilByPath[devicePath] = time.monotonic() + 10.0
+				log.debug(f"Cadence HID device busy, skipping for now: {devicePath}")
+				return None
+			raise
+
 	# display on device (called by NVDA or manually in some cases)
 	def display(self, cells: list[int]):
 		self.recordScreen(cells)
 		# log.info(f"display {len(cells)} {self.numRows} {self.numCols}")
 		if len(cells) < self.numRows * self.numCols:
-			cells = [(cells[i] if i < len(cells) else 0) for i in self.numRows * self.numCols]
-		cells = cells[:(self.numRows * self.numCols)]
+			cells = [(cells[i] if i < len(cells) else 0) for i in range(self.numRows * self.numCols)]
+		cells = cells[: (self.numRows * self.numCols)]
 		fullImage = cellsToImage(cells, self.numRows)
 		for devI, device in enumerate(self.devices):
 			sides = device.getSides()
@@ -577,7 +678,7 @@ class MainCadenceDisplayDriver(braille.BrailleDisplayDriver):
 				image = joinImagesHorizontally(image, rightSideImage)
 			devCells = imageToCells(image)
 			device.display(devCells)
-	
+
 	def recordScreen(self, cells: list[int]):
 		self.recordText(cells)
 
@@ -594,7 +695,7 @@ class MainCadenceDisplayDriver(braille.BrailleDisplayDriver):
 		if flipped:
 			image = flipImage(image)
 		return image
-	
+
 	# flip keys if necessary due to device position
 	def rotateKey(self, key: MiniKey, pos: DevPosition) -> MiniKey:
 		if pos == DevPosition.TopLeft or pos == DevPosition.TopRight:
@@ -629,23 +730,23 @@ class MainCadenceDisplayDriver(braille.BrailleDisplayDriver):
 							if key in mirroredKeys:
 								key = mirroredKeys[key]
 						key = self.rotateKey(key, self.getDevPosition((devIndex, devSide)))
-						if not key in keysDown:
+						if key not in keysDown:
 							keysDown.append((key, (devIndex, devSide)))
 			newKeys = [key for key in keysDown if key not in self.prevKeysDown]
-			keysUp = [key for key in self.prevKeysDown if not key in keysDown]
+			keysUp = [key for key in self.prevKeysDown if key not in keysDown]
 			if len(newKeys) > 0:
 				self.composedKeys = []
 				for key in newKeys:
-					if not key in self.liveKeys:
+					if key not in self.liveKeys:
 						self.liveKeys.append(key)
 			if len(keysUp) > 0:
-				self.liveKeys = [key for key in self.liveKeys if not key in keysUp]
+				self.liveKeys = [key for key in self.liveKeys if key not in keysUp]
 
 			end = len(self.composedKeys) != 0 and len(self.liveKeys) == 0
 
 			if len(keysUp) > 0:
 				for key in keysUp:
-					if not key in self.composedKeys:
+					if key not in self.composedKeys:
 						self.composedKeys.append(key)
 
 			if len(newKeys) > 0:
@@ -696,7 +797,7 @@ class MainCadenceDisplayDriver(braille.BrailleDisplayDriver):
 		self.updateOneHanded()
 
 	def shouldBeOneHanded(self):
-		return (self.numCols == 12)
+		return self.numCols == 12
 
 	def updateOneHanded(self):
 		newOneHanded = self.shouldBeOneHanded()
@@ -714,9 +815,9 @@ class MainCadenceDisplayDriver(braille.BrailleDisplayDriver):
 	def afterDevicePositionsChanged(self):
 		self.updateScreenSize()
 		self.refreshScreen()
-	
+
 	def refreshScreen(self):
-		if self.lastDisplayedText != None:
+		if self.lastDisplayedText is not None:
 			self.display(self.lastDisplayedText)
 
 	# move current device position by flipping it
