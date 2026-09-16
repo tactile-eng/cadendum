@@ -14,6 +14,9 @@ import hidpi
 import hwPortUtils
 import brailleInput
 import time
+import traceback
+import wx
+import threading
 
 from ctypes import Structure, c_void_p
 from ctypes.wintypes import DWORD, HWND, PULONG
@@ -526,7 +529,7 @@ class CadenceDeviceDriver(HidBrailleDriver):
 
 	# cleanup on exit (called by NVDA)
 	def terminate(self):
-		log.info("## MainCadenceDisplayDriver Terminate")
+		log.info("## CadenceDeviceDriver Terminate")
 		self.setOneHanded(True)
 		try:
 			super().terminate()
@@ -536,6 +539,13 @@ class CadenceDeviceDriver(HidBrailleDriver):
 	def saveSettings(self):
 		pass
 
+num_retries = 0
+def do_retry(main_driver, seconds: int):
+	try:
+		time.sleep(seconds)
+		main_driver.connect()
+	except Exception as e:
+		log.error(f"error retrying connecting {e}")
 
 # A driver for multiple devices connected simultaneously
 # This is the driver than NVDA sees, but actual communication with the device is delegated to CadenceDeviceDriver
@@ -576,9 +586,15 @@ class MainCadenceDisplayDriver(braille.BrailleDisplayDriver):
 		self.devices = []
 		self.keyGestureHandled = False
 		self.lastDisplayedText = None
-
-		# cooldown tracker for busy HID paths (prevents tight reconnect loops)
-		self._busyUntilByPath: dict[str, float] = {}
+		self.port = port
+		try:
+			self.connect()
+		except Exception as e:
+			log.error(f"error connecting {e}")
+			raise e
+		
+	def connect(self):
+		self.retryTimer = -1
 
 		# check for USB devices
 		for devMatch in self._getTryPorts("usb"):
@@ -598,18 +614,37 @@ class MainCadenceDisplayDriver(braille.BrailleDisplayDriver):
 				if device is not None:
 					self.devices.append(device)
 
-		# if no devices, error
-		if len(self.devices) == 0:
-			raise RuntimeError("no cadence devices")
+		global num_retries
+		if self.retryTimer > 0:
+			if num_retries > 5:
+				raise RuntimeError(f"unable to connect to Cadence device(s), exceeded max retries")
+			num_retries += 1
+			log.warn(f"##################### unable to connect to cadence device(s), retrying in {self.retryTimer} seconds")
+			thread = threading.Thread(target = do_retry, args = (self, self.retryTimer))
+			thread.start()
+			return
+		elif len(self.devices) == 0:
+			raise Exception("unable to connect to Cadence device(s)")
+		else:
+			log.info(f"########################## cadence driver initialized {self.port} {self.devices}")
+			num_retries = 0
 
-		log.info(f"########################## cadence driver initialized {port} {self.devices}")
+		if len(self.devices) > 0:
+			for devI, device in enumerate(self.devices):
+				for side in device.getSides():
+					log.info(f"device: {devI} {side} {device.getPosition(side)}")
+			
+			# initialize screen size
+			self.updateScreenSize()
 
-		for devI, device in enumerate(self.devices):
-			for side in device.getSides():
-				log.info(f"device: {devI} {side} {device.getPosition(side)}")
-
-		# initialize screen size
-		self.updateScreenSize()
+	def terminate(self):
+		log.info("## MainCadenceDisplayDriver Terminate")
+		try:
+			super().terminate()
+			for device in self.devices:
+				device.terminate()
+		except Exception as e:
+			log.error(e)
 
 	def _tryCreateDevice(self, devMatch):
 		devicePath = ""
@@ -633,19 +668,15 @@ class MainCadenceDisplayDriver(braille.BrailleDisplayDriver):
 				except Exception:
 					pass
 
-			now = time.monotonic()
-			busyUntil = self._busyUntilByPath.get(devicePath, 0.0)
-			if now < busyUntil:
-				log.debug(f"Skipping temporarily busy cadence HID path: {devicePath}")
-				return None
-
 		try:
 			return CadenceDeviceDriver(devMatch, self, len(self.devices))
 		except PermissionError as e:
 			if _is_winerror_busy(e):
 				if devicePath:
 					# Longer cooldown to stop scan-loop thrash on busy Bluetooth HID.
-					self._busyUntilByPath[devicePath] = time.monotonic() + 10.0
+					self.retryTimer = max(self.retryTimer, 10)
+				else:
+					self.retryTimer = max(self.retryTimer, 1)
 				log.debug(f"Cadence HID device busy, skipping for now: {devicePath}")
 				return None
 			raise
@@ -653,7 +684,9 @@ class MainCadenceDisplayDriver(braille.BrailleDisplayDriver):
 			if _is_winerror_busy(e):
 				if devicePath:
 					# Longer cooldown to stop scan-loop thrash on busy Bluetooth HID.
-					self._busyUntilByPath[devicePath] = time.monotonic() + 10.0
+					self.retryTimer = max(self.retryTimer, 10)
+				else:
+					self.retryTimer = max(self.retryTimer, 1)
 				log.debug(f"Cadence HID device busy, skipping for now: {devicePath}")
 				return None
 			raise
