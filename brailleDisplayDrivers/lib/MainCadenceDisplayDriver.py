@@ -539,10 +539,17 @@ class CadenceDeviceDriver(HidBrailleDriver):
 	def saveSettings(self):
 		pass
 
+currently_retrying = False
+def is_currently_retrying():
+	global currently_retrying
+	return currently_retrying
+
 num_retries = 0
 def do_retry(main_driver, seconds: int):
 	try:
+		global currently_retrying
 		time.sleep(seconds)
+		currently_retrying = False
 		main_driver.connect()
 	except Exception as e:
 		log.error(f"error retrying connecting {e}")
@@ -620,6 +627,8 @@ class MainCadenceDisplayDriver(braille.BrailleDisplayDriver):
 				raise RuntimeError(f"unable to connect to Cadence device(s), exceeded max retries")
 			num_retries += 1
 			log.warn(f"##################### unable to connect to cadence device(s), retrying in {self.retryTimer} seconds")
+			global currently_retrying
+			currently_retrying = True
 			thread = threading.Thread(target = do_retry, args = (self, self.retryTimer))
 			thread.start()
 			return

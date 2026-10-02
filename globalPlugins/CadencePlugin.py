@@ -3,6 +3,7 @@ from logHandler import log
 import braille
 from brailleDisplayDrivers.lib.CadenceDisplayDriverWithImage import CadenceDisplayDriverWithImage
 from brailleDisplayDrivers.lib.CadenceDisplayDriverWithTable import CadenceDisplayDriverWithTable
+from brailleDisplayDrivers.lib.MainCadenceDisplayDriver import is_currently_retrying
 
 log.info("CadencePlugin Init")
 
@@ -36,6 +37,19 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				log.error(f"cycleCadenceLayout failed: {e}")
 		else:
 			log.error("cycleCadenceLayout without CadenceDisplayDriver")
+	
+	def script_doReconnect(self, gesture):
+		"""Attempt to reconnect to cadence device"""
+		display = braille.handler.display
+		if isinstance(display, CadenceDisplayDriverWithImage):
+			if is_currently_retrying():
+				log.warn("reconnect: already reconnecting")
+			else:
+				log.info("reconnect: display set, reconnecting")
+				display.connect()
+		else:
+			log.info("reconnect: display not set, attempting to set")
+			braille.handler.setDisplayByName("CadenceDisplayDriver")
 
 	# taken shortcuts: 1qrnm7s23pu54adflbtc6kg
 	__gestures={
@@ -44,4 +58,5 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		"kb:NVDA+shift+I": "cycleCadenceLayout",
 		"kb:NVDA+Shift+T": "doToggleTable",
 		"br(hidBrailleStandard):space+dot1+dot2+dot4+dot5": "doToggleTable",
+		"kb:NVDA+Shift+R": "doReconnect",
 	}
