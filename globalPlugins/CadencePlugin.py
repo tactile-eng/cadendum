@@ -58,5 +58,5 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		"kb:NVDA+shift+I": "cycleCadenceLayout",
 		"kb:NVDA+Shift+T": "doToggleTable",
 		"br(hidBrailleStandard):space+dot1+dot2+dot4+dot5": "doToggleTable",
-		"kb:NVDA+Shift+R": "doReconnect",
+		"kb:NVDA+Shift+C": "doReconnect",
 	}
